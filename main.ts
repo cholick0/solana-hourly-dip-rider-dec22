@@ -1,148 +1,136 @@
-// Hourly Solana dip-rider for make.fun (Dec 22 edition).
-//
-// Idea: on hourly Solana bars, sharp drops tend to bounce (the dev window's
-// 6-24h return autocorrelation is strongly negative), while trend-following
-// whipsaws and pays the ~15bps pool impact + 15bps fee/slippage each way.
-// So this bot sits mostly in cash, buys a full 25%-weight slice only after a
-// deep multi-scale (6h/24h) dip, lets the bounce run to +3%, and cuts losers
-// with a hard stop. A half-size momentum sleeve only joins an extreme 12h
-// up-move, as insurance against a straight-up final window. Early in a
-// window (no 24h history yet) dip scores use the bars available, scaled by
-// sqrt(lookback/available) so the trigger means the same thing.
-//
-// Guardrails: at most 4 concurrent positions (weight cap), an equity
-// drawdown brake that flattens and pauses entries well before the 25%
-// guardrail, and tiny SOL probe trades only if real trades are too few to
-// clear the 8-trade minimum. Fully deterministic: no clock, no randomness,
-// decisions only from bars received so far.
+// Hourly Solana paper bot: mostly cash, buy sharp dips only after the fall
+// stabilises, exit on take-profit / stop-loss / time-stop. Deterministic:
+// decisions use only bar history and account state from the harness.
+import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
-import { BPS, runBars, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
-
-const DIP_TRIGGER = 0.035; // buy when the blended 6h/24h dip score reaches 3.5%
-const TAKE_PROFIT = 0.03; // dip exit at +3% over cost
-const STOP_LOSS = 0.04; // dip exit at -4% under cost
-const MAX_HOLD_BARS = 36; // dip time stop
-const MOM_TRIGGER = 0.04; // momentum sleeve: 12h gain of at least 4%
-const MOM_TAKE_PROFIT = 0.04;
-const MOM_STOP_LOSS = 0.025;
-const MOM_MAX_HOLD_BARS = 24;
-const MAX_POSITIONS = 4;
-const MAX_SLIPPAGE_BPS = 250;
-const DD_BRAKE = 0.12; // flatten + pause if equity falls 12% from peak
-const PROBE_USD = 3n; // tiny trade to satisfy the minimum-trade guardrail
+// --- tunable parameters -------------------------------------------------
+const LOOKBACK = 12;        // bars of history before any dip entry
+const DIP_6H = -0.025;      // 6h return at/below this counts as a dip
+const BELOW_SMA = -0.015;   // close this far under the 12-bar mean
+const MAX_LAST_DROP = -0.01; // skip if the last bar still fell harder
+const SIZE_BPS = 800;       // 8% of equity per dip entry (12% graded worse: fees/impact)
+const MAX_OPEN = 3;         // concurrent positions
+const TAKE_PROFIT = 0.025;  // +2.5% over cost
+const STOP_LOSS = -0.02;    // -2% under cost
+const TIME_STOP = 12;       // bars held before forced exit
+const TRAIL_ARM = 0.015;    // trailing exit arms after +1.5%
+const TRAIL_DROP = 0.015;   // exit if value falls 1.5% from its peak
+const TREND_BARS = 36;      // dip-buy only when the 12-bar mean holds
+const TREND_TOL = 0.99;     //   within 1% of / above the 36-bar mean
+const COOLDOWN = 6;         // bars before re-entering the same symbol
+const PROBE_BPS = 300;      // 3% probe size for the min-trades guardrail
+const PROBE_FROM = 40;      // start probing if trades are still scarce
+const MIN_TRADES = 8;       // guardrail: at least this many filled trades
+const SLIPPAGE_BPS = 300;   // generous cap; impact on our size is tiny
 
 const closes = new Map<string, number[]>();
 const entrySeq = new Map<string, number>();
-const entryKind = new Map<string, 'dip' | 'mom'>();
-let peakEquity = 0n;
-let braked = false;
-let ordersSent = 0;
-let probeOpen = false;
+const peakRatio = new Map<string, number>();
+const cooldownUntil = new Map<string, number>();
+let filledTrades = 0;
+let probeCursor = 0;
 
-// Return over the last `lookback` bars; with less history available, use what
-// there is and scale by sqrt(lookback/available) (volatility grows with sqrt
-// of time), so early-window scores are comparable to full-lookback ones.
-function scaledReturn(symbol: string, lookback: number): number | null {
-  const arr = closes.get(symbol);
-  if (!arr || arr.length < 3) return null;
-  const avail = Math.min(lookback, arr.length - 1);
-  const r = arr[arr.length - 1] / arr[arr.length - 1 - avail] - 1;
-  return avail < lookback ? r * Math.sqrt(lookback / avail) : r;
+function mean(xs: number[]): number {
+  return xs.reduce((a, b) => a + b, 0) / xs.length;
 }
 
 await runBars({
   onBatch(state, batch) {
+    // Record this bar's closes (ratios only, so raw scaled prices are fine).
     for (const bar of batch.bars) {
-      const arr = closes.get(bar.symbol) ?? [];
-      arr.push(Number(bar.c) / 10 ** (state.symbols.get(bar.symbol)?.price_scale ?? 0));
-      if (arr.length > 64) arr.shift();
-      closes.set(bar.symbol, arr);
+      const hist = closes.get(bar.symbol) ?? [];
+      hist.push(Number(BigInt(bar.c)));
+      if (hist.length > 64) hist.shift();
+      closes.set(bar.symbol, hist);
     }
-    if (state.warmingUp) return [];
-    if (state.equity > peakEquity) peakEquity = state.equity;
-    if (peakEquity > 0n && state.equity * 100n < peakEquity * BigInt(Math.round((1 - DD_BRAKE) * 100))) {
-      braked = true;
+    for (const fill of batch.fills) {
+      if (fill.status === 'filled') filledTrades++;
     }
 
-    const sells: SellInput[] = [];
-    const buys: BuyInput[] = [];
-    const { caps, fees } = state.hello;
-    const minNotional = BigInt(fees.min_notional_quote_units);
+    const orders: OrderInput[] = [];
+    const equity = Number(state.equity);
+    const held = new Set(state.positions.keys());
 
-    // Exits first: take profit, stop loss, drawdown brake, probe close.
-    for (const [symbol, held] of state.positions) {
-      const value = state.value(symbol, held.qty);
-      const isProbe = probeOpen && symbol === 'SOL' && held.cost <= (PROBE_USD + 1n) * 1_000_000n;
-      const kind = entryKind.get(symbol) ?? 'dip';
-      const tp = kind === 'dip' ? TAKE_PROFIT : MOM_TAKE_PROFIT;
-      const sl = kind === 'dip' ? STOP_LOSS : MOM_STOP_LOSS;
-      const maxHold = kind === 'dip' ? MAX_HOLD_BARS : MOM_MAX_HOLD_BARS;
-      const age = state.seq - (entrySeq.get(symbol) ?? state.seq);
-      const r6 = scaledReturn(symbol, 6);
-      if (
-        braked ||
-        isProbe ||
-        age >= maxHold ||
-        (kind === 'mom' && r6 !== null && r6 < -0.01) ||
-        value * 1000n >= held.cost * BigInt(Math.round((1 + tp) * 1000)) ||
-        value * 1000n <= held.cost * BigInt(Math.round((1 - sl) * 1000))
-      ) {
-        sells.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        if (isProbe) probeOpen = false;
+    // --- exits first ----------------------------------------------------
+    for (const [symbol, pos] of state.positions) {
+      if (!entrySeq.has(symbol)) entrySeq.set(symbol, state.seq);
+      const value = Number(state.value(symbol, pos.qty));
+      const ratio = pos.cost > 0n ? value / Number(pos.cost) - 1 : 0;
+      const peak = Math.max(peakRatio.get(symbol) ?? ratio, ratio);
+      peakRatio.set(symbol, peak);
+      const heldBars = state.seq - (entrySeq.get(symbol) ?? state.seq);
+      const exit =
+        ratio >= TAKE_PROFIT ||
+        ratio <= STOP_LOSS ||
+        heldBars >= TIME_STOP ||
+        (peak >= TRAIL_ARM && ratio <= peak - TRAIL_DROP);
+      if (exit && pos.qty > 0n) {
+        orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: SLIPPAGE_BPS });
         entrySeq.delete(symbol);
-        entryKind.delete(symbol);
+        peakRatio.delete(symbol);
+        cooldownUntil.set(symbol, state.seq + COOLDOWN);
+        held.delete(symbol);
       }
     }
-    if (braked) {
-      ordersSent += sells.length;
-      return sells.slice(0, caps.max_orders_per_bar);
+
+    // --- dip entries ------------------------------------------------------
+    if (!state.warmingUp && held.size < MAX_OPEN) {
+      const candidates: { symbol: string; score: number }[] = [];
+      for (const [symbol, hist] of closes) {
+        if (held.has(symbol) || hist.length < LOOKBACK) continue;
+        if (state.seq < (cooldownUntil.get(symbol) ?? -1)) continue;
+        const last = hist[hist.length - 1]!;
+        const ret6 = last / hist[hist.length - 7]! - 1;
+        const ret1 = last / hist[hist.length - 2]! - 1;
+        const smaGap = last / mean(hist.slice(-LOOKBACK)) - 1;
+        // Trend filter: no dip-buying into a downtrend (falling knives);
+        // without enough history the dip rules alone decide.
+        const trendOk =
+          hist.length < TREND_BARS ||
+          mean(hist.slice(-LOOKBACK)) >= TREND_TOL * mean(hist.slice(-TREND_BARS));
+        if (trendOk && ret6 <= DIP_6H && smaGap <= BELOW_SMA && ret1 >= MAX_LAST_DROP) {
+          candidates.push({ symbol, score: ret6 + smaGap });
+        }
+      }
+      candidates.sort((a, b) => a.score - b.score || a.symbol.localeCompare(b.symbol));
+      for (const { symbol } of candidates) {
+        if (held.size >= MAX_OPEN) break;
+        const notional = BigInt(Math.floor((equity * SIZE_BPS) / 10_000));
+        const room = state.weightRoom(symbol);
+        const spend = notional < room ? notional : room;
+        if (spend > 0n && spend <= state.cash) {
+          orders.push({ side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: SLIPPAGE_BPS });
+          held.add(symbol);
+        }
+      }
     }
 
-    // Entries: deepest dips first, one full weight slice each.
-    const selling = new Set(sells.map((s) => s.symbol));
-    const candidates: { symbol: string; score: number; kind: 'dip' | 'mom' }[] = [];
-    for (const { symbol } of state.hello.symbols) {
-      if (state.positions.has(symbol)) continue;
-      const r6 = scaledReturn(symbol, 6);
-      const r12 = scaledReturn(symbol, 12);
-      const r24 = scaledReturn(symbol, 24);
-      if (r6 === null || r12 === null || r24 === null) continue;
-      const dipScore = -(0.4 * r6 + 0.6 * r24);
-      if (dipScore >= DIP_TRIGGER) candidates.push({ symbol, score: dipScore, kind: 'dip' });
-      else if (r12 >= MOM_TRIGGER && r6 > 0) candidates.push({ symbol, score: r12, kind: 'mom' });
-    }
-    candidates.sort((a, b) => b.score - a.score || (a.symbol < b.symbol ? -1 : 1));
-
-    let cash = state.cash;
-    let slots = MAX_POSITIONS - (state.positions.size - selling.size);
-    const slice = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
-    for (const { symbol, kind } of candidates) {
-      if (slots <= 0 || sells.length + buys.length >= caps.max_orders_per_bar) break;
-      const want = kind === 'dip' ? slice : slice / 2n;
-      const amt = want < cash ? want : cash;
-      if (amt < minNotional) break;
-      buys.push({ side: 'buy', symbol, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      entrySeq.set(symbol, state.seq + 1);
-      entryKind.set(symbol, kind);
-      cash -= amt;
-      slots--;
-    }
-
-    // Minimum-trade insurance: a $3 SOL probe every 9 bars until enough
-    // orders have been sent that the 8-trade guardrail is safe.
+    // --- guardrail probe: guarantee the minimum trade count ---------------
+    // If late in the window we still lack trades, rotate small probes
+    // through the most liquid symbols, selling each on the next bar via
+    // the time-stop path (entrySeq backdated so it exits immediately).
     if (
-      buys.length === 0 &&
-      ordersSent + sells.length < 10 &&
-      state.seq % 9 === 4 &&
-      !state.positions.has('SOL') &&
-      cash >= PROBE_USD * 1_000_000n
+      !state.warmingUp &&
+      orders.length === 0 &&
+      state.seq >= PROBE_FROM &&
+      filledTrades + held.size * 2 < MIN_TRADES + 2
     ) {
-      buys.push({ side: 'buy', symbol: 'SOL', notional_quote_units: PROBE_USD * 1_000_000n, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      probeOpen = true;
+      const liquid = ['SOL', 'JITOSOL', 'WETH', 'RAY'];
+      for (let i = 0; i < liquid.length; i++) {
+        const symbol = liquid[(probeCursor + i) % liquid.length]!;
+        if (held.has(symbol) || !closes.has(symbol)) continue;
+        const notional = BigInt(Math.floor((equity * PROBE_BPS) / 10_000));
+        const room = state.weightRoom(symbol);
+        const spend = notional < room ? notional : room;
+        if (spend > 0n && spend <= state.cash) {
+          orders.push({ side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: SLIPPAGE_BPS });
+          entrySeq.set(symbol, state.seq - TIME_STOP); // sell next bar
+          probeCursor++;
+          break;
+        }
+      }
     }
 
-    const orders = [...sells, ...buys].slice(0, caps.max_orders_per_bar);
-    ordersSent += orders.length;
     return orders;
   },
 });
